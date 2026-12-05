@@ -3,8 +3,11 @@ import csv
 import sys
 import time
 from pathlib import Path
+import os
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
 
-from cryptography.hazmat.primitives.asymmetric import x25519, ec
+from cryptography.hazmat.primitives.asymmetric import x25519, ec, mlkem
 from cryptography.hazmat.primitives import serialization
 
 
@@ -122,10 +125,81 @@ def ecdh_p521_decapsulate(private_key, ciphertext):
     return private_key.exchange(ec.ECDH(), ephemeral_public)
 
 
+# ========== ML-KEM-768 ==========
+
+def mlkem768_keygen():
+    private = mlkem.MLKEM768PrivateKey.generate()
+    return private, private.public_key()
+
+
+def mlkem768_encapsulate(public_key):
+    shared_secret, ciphertext = public_key.encapsulate()
+    return ciphertext, shared_secret
+
+
+def mlkem768_decapsulate(private_key, ciphertext):
+    return private_key.decapsulate(ciphertext)
+
+# ========== ML-KEM-1024 ==========
+
+def mlkem1024_keygen():
+    private = mlkem.MLKEM1024PrivateKey.generate()
+    return private, private.public_key()
+
+
+def mlkem1024_encapsulate(public_key):
+    shared_secret, ciphertext = public_key.encapsulate()
+    return ciphertext, shared_secret
+
+
+def mlkem1024_decapsulate(private_key, ciphertext):
+    return private_key.decapsulate(ciphertext)
+    
+
+# ========== RSA-OAEP-3072 ==========
+
+def rsa3072_keygen():
+    private = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=3072
+    )
+    return private, private.public_key()
+
+
+def rsa3072_encapsulate(public_key):
+    secret = os.urandom(32)
+
+    ciphertext = public_key.encrypt(
+        secret,
+        padding.OAEP(
+            mgf=padding.MGF1(
+                algorithm=hashes.SHA256()
+            ),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
+    return ciphertext, secret
+
+
+def rsa3072_decapsulate(private_key, ciphertext):
+    return private_key.decrypt(
+        ciphertext,
+        padding.OAEP(
+            mgf=padding.MGF1(
+                algorithm=hashes.SHA256()
+            ),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
 # ========== BENCHMARK ==========
 
-def benchmark(algorithm, operation, action, writer):
-    for run in range(101):
+
+def benchmark(algorithm, operation, action, writer, runs=101):
+    for run in range(runs):
         start = time.perf_counter_ns()
         action()
         end = time.perf_counter_ns()
@@ -139,7 +213,7 @@ def benchmark(algorithm, operation, action, writer):
             end - start
         ])
 
-    print(f"Completed {algorithm} {operation}: 101 runs")
+    print(f"Completed {algorithm} {operation}: {runs} runs")
 
 
 # ========== MAIN ==========
@@ -193,7 +267,40 @@ def main():
     )
 
 
-    print("All four shared secrets verified successfully!")
+    # ML-KEM-768 setup
+    mlkem_private, mlkem_public = mlkem768_keygen()
+
+    mlkem_ciphertext, mlkem_secret = mlkem768_encapsulate(
+        mlkem_public
+    )
+
+    assert mlkem_secret == mlkem768_decapsulate(
+        mlkem_private, mlkem_ciphertext
+    )
+
+    # ML-KEM-1024 setup
+    mlkem1024_private, mlkem1024_public = mlkem1024_keygen()
+
+    mlkem1024_ciphertext, mlkem1024_secret = mlkem1024_encapsulate(
+        mlkem1024_public
+    )
+
+    assert mlkem1024_secret == mlkem1024_decapsulate(
+        mlkem1024_private, mlkem1024_ciphertext
+    )
+
+    # RSA-OAEP-3072 setup
+    rsa3072_private, rsa3072_public = rsa3072_keygen()
+
+    rsa3072_ciphertext, rsa3072_secret = rsa3072_encapsulate(
+        rsa3072_public
+    )
+
+    assert rsa3072_secret == rsa3072_decapsulate(
+        rsa3072_private, rsa3072_ciphertext
+    )
+
+    print("All seven shared secrets verified successfully!")
 
     with csv_path.open("w", newline="") as file:
         writer = csv.writer(file)
@@ -269,6 +376,68 @@ def main():
             "ECDH-P-521", "decapsulate",
             lambda: ecdh_p521_decapsulate(
                 p521_private, p521_ciphertext
+            ),
+            writer
+        )
+
+        # ML-KEM-768
+        benchmark(
+            "ML-KEM-768", "keygen",
+            mlkem768_keygen, writer
+        )
+
+        benchmark(
+            "ML-KEM-768", "encapsulate",
+            lambda: mlkem768_encapsulate(mlkem_public),
+            writer
+        )
+
+        benchmark(
+            "ML-KEM-768", "decapsulate",
+            lambda: mlkem768_decapsulate(
+                mlkem_private, mlkem_ciphertext
+            ),
+            writer
+        )
+
+
+        # ML-KEM-1024
+        benchmark(
+            "ML-KEM-1024", "keygen",
+            mlkem1024_keygen, writer
+        )
+
+        benchmark(
+            "ML-KEM-1024", "encapsulate",
+            lambda: mlkem1024_encapsulate(mlkem1024_public),
+            writer
+        )
+
+        benchmark(
+            "ML-KEM-1024", "decapsulate",
+            lambda: mlkem1024_decapsulate(
+                mlkem1024_private, mlkem1024_ciphertext
+            ),
+            writer
+        )
+
+        # RSA-OAEP-3072
+        benchmark(
+            "RSA-OAEP-3072", "keygen",
+            rsa3072_keygen, writer,
+            runs=21
+        )
+
+        benchmark(
+            "RSA-OAEP-3072", "encapsulate",
+            lambda: rsa3072_encapsulate(rsa3072_public),
+            writer
+        )
+
+        benchmark(
+            "RSA-OAEP-3072", "decapsulate",
+            lambda: rsa3072_decapsulate(
+                rsa3072_private, rsa3072_ciphertext
             ),
             writer
         )
