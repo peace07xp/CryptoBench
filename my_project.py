@@ -1,599 +1,315 @@
+"""
+Usage:
+    python my_project.py results/run-1
+    python my_project.py results/run-2
+
+Requires cryptography >= 50. Produces a CSV of *actual* measurements. Never
+synthesizes results. A temporary CSV becomes raw.csv only after a complete run.
+"""
 
 import csv
+import os
+import platform
+import ssl
 import sys
 import time
 from pathlib import Path
-import os
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import rsa, padding
 
-from cryptography.hazmat.primitives.asymmetric import x25519, ec, mlkem
-from cryptography.hazmat.primitives import serialization
+import cryptography
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import (
+    ec, ed25519, mlkem, mldsa, padding, rsa, x25519,
+)
+from cryptography.hazmat.primitives.ciphers.aead import (
+    AESGCM, AESGCMSIV, ChaCha20Poly1305,
+)
+
+HEADER = ["part", "algorithm", "operation", "message_bytes", "run", "nanoseconds"]
+SIZES = (64, 1024, 16384, 1048576)
 
 
-# ========== X25519 ==========
+def rsa_gen(bits):
+    private = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    return private, private.public_key()
 
-def x25519_keygen():
+
+def oaep_padding():
+    return padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(),
+        label=None,
+    )
+
+
+def rsa_encapsulate(public):
+    secret = os.urandom(32)  # Deliberately INSIDE encapsulate timing
+    return public.encrypt(secret, oaep_padding()), secret
+
+
+def rsa_decapsulate(private, ciphertext):
+    return private.decrypt(ciphertext, oaep_padding())
+
+
+def ec_gen(curve):
+    private = ec.generate_private_key(curve)
+    return private, private.public_key()
+
+
+def ec_encapsulate(public, curve):
+    ephemeral = ec.generate_private_key(curve)  # INSIDE timing
+    secret = ephemeral.exchange(ec.ECDH(), public)
+    ciphertext = ephemeral.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    return ciphertext, secret
+
+
+def ec_decapsulate(private, ciphertext, curve):
+    ephemeral_public = ec.EllipticCurvePublicKey.from_encoded_point(
+        curve, ciphertext
+    )
+    return private.exchange(ec.ECDH(), ephemeral_public)
+
+
+def x25519_gen():
     private = x25519.X25519PrivateKey.generate()
     return private, private.public_key()
 
 
-def x25519_encapsulate(public_key):
-    ephemeral = x25519.X25519PrivateKey.generate()
-
-    secret = ephemeral.exchange(public_key)
-
+def x25519_encapsulate(public):
+    ephemeral = x25519.X25519PrivateKey.generate()  # INSIDE timing
+    secret = ephemeral.exchange(public)
     ciphertext = ephemeral.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw
+        format=serialization.PublicFormat.Raw,
     )
-
     return ciphertext, secret
 
 
-def x25519_decapsulate(private_key, ciphertext):
-    ephemeral_public = x25519.X25519PublicKey.from_public_bytes(
-        ciphertext
-    )
-    return private_key.exchange(ephemeral_public)
+def x25519_decapsulate(private, ciphertext):
+    ephemeral_public = x25519.X25519PublicKey.from_public_bytes(ciphertext)
+    return private.exchange(ephemeral_public)
 
 
-# ========== ECDH-P-256 ==========
-
-def ecdh_keygen():
-    private = ec.generate_private_key(ec.SECP256R1())
-    return private, private.public_key()
-
-
-def ecdh_encapsulate(public_key):
-    ephemeral = ec.generate_private_key(ec.SECP256R1())
-
-    secret = ephemeral.exchange(ec.ECDH(), public_key)
-
-    ciphertext = ephemeral.public_key().public_bytes(
-        encoding=serialization.Encoding.X962,
-        format=serialization.PublicFormat.UncompressedPoint
-    )
-
+def kem_public_encapsulate(public):
+    secret, ciphertext = public.encapsulate()  # ML-KEM API order
     return ciphertext, secret
 
 
-def ecdh_decapsulate(private_key, ciphertext):
-    ephemeral_public = ec.EllipticCurvePublicKey.from_encoded_point(
-        ec.SECP256R1(),
-        ciphertext
-    )
-
-    return private_key.exchange(ec.ECDH(), ephemeral_public)
+def kem_private_decapsulate(private, ciphertext):
+    return private.decapsulate(ciphertext)
 
 
-# ========== ECDH-P-384 ==========
-
-def ecdh_p384_keygen():
-    private = ec.generate_private_key(ec.SECP384R1())
-    return private, private.public_key()
-
-
-def ecdh_p384_encapsulate(public_key):
-    ephemeral = ec.generate_private_key(ec.SECP384R1())
-
-    secret = ephemeral.exchange(ec.ECDH(), public_key)
-
-    ciphertext = ephemeral.public_key().public_bytes(
-        encoding=serialization.Encoding.X962,
-        format=serialization.PublicFormat.UncompressedPoint
-    )
-
-    return ciphertext, secret
-
-
-def ecdh_p384_decapsulate(private_key, ciphertext):
-    ephemeral_public = ec.EllipticCurvePublicKey.from_encoded_point(
-        ec.SECP384R1(),
-        ciphertext
-    )
-
-    return private_key.exchange(ec.ECDH(), ephemeral_public)
-
-
-# ========== ECDH-P-521 ==========
-
-def ecdh_p521_keygen():
-    private = ec.generate_private_key(ec.SECP521R1())
-    return private, private.public_key()
-
-
-def ecdh_p521_encapsulate(public_key):
-    ephemeral = ec.generate_private_key(ec.SECP521R1())
-
-    secret = ephemeral.exchange(ec.ECDH(), public_key)
-
-    ciphertext = ephemeral.public_key().public_bytes(
-        encoding=serialization.Encoding.X962,
-        format=serialization.PublicFormat.UncompressedPoint
-    )
-
-    return ciphertext, secret
-
-
-def ecdh_p521_decapsulate(private_key, ciphertext):
-    ephemeral_public = ec.EllipticCurvePublicKey.from_encoded_point(
-        ec.SECP521R1(),
-        ciphertext
-    )
-
-    return private_key.exchange(ec.ECDH(), ephemeral_public)
-
-
-# ========== ML-KEM-768 ==========
-
-def mlkem768_keygen():
-    private = mlkem.MLKEM768PrivateKey.generate()
-    return private, private.public_key()
-
-
-def mlkem768_encapsulate(public_key):
-    shared_secret, ciphertext = public_key.encapsulate()
-    return ciphertext, shared_secret
-
-
-def mlkem768_decapsulate(private_key, ciphertext):
-    return private_key.decapsulate(ciphertext)
-
-# ========== ML-KEM-1024 ==========
-
-def mlkem1024_keygen():
-    private = mlkem.MLKEM1024PrivateKey.generate()
-    return private, private.public_key()
-
-
-def mlkem1024_encapsulate(public_key):
-    shared_secret, ciphertext = public_key.encapsulate()
-    return ciphertext, shared_secret
-
-
-def mlkem1024_decapsulate(private_key, ciphertext):
-    return private_key.decapsulate(ciphertext)
-    
-
-# ========== RSA-OAEP-3072 ==========
-
-def rsa3072_keygen():
-    private = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=3072
-    )
-    return private, private.public_key()
-
-
-def rsa3072_encapsulate(public_key):
-    secret = os.urandom(32)
-
-    ciphertext = public_key.encrypt(
-        secret,
-        padding.OAEP(
-            mgf=padding.MGF1(
-                algorithm=hashes.SHA256()
-            ),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-
-    return ciphertext, secret
-
-
-def rsa3072_decapsulate(private_key, ciphertext):
-    return private_key.decrypt(
-        ciphertext,
-        padding.OAEP(
-            mgf=padding.MGF1(
-                algorithm=hashes.SHA256()
-            ),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-
-# ========== RSA-OAEP-7680 ==========
-
-def rsa7680_keygen():
-    private = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=7680
-    )
-    return private, private.public_key()
-
-
-def rsa7680_encapsulate(public_key):
-    secret = os.urandom(32)
-
-    ciphertext = public_key.encrypt(
-        secret,
-        padding.OAEP(
-            mgf=padding.MGF1(
-                algorithm=hashes.SHA256()
-            ),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-
-    return ciphertext, secret
-
-
-def rsa7680_decapsulate(private_key, ciphertext):
-    return private_key.decrypt(
-        ciphertext,
-        padding.OAEP(
-            mgf=padding.MGF1(
-                algorithm=hashes.SHA256()
-            ),
-            algorithm=hashes.SHA256(),
-            label=None
-        )
-    )
-
-# ========== RSA-PSS-3072 ==========
-
-def rsa_pss3072_keygen():
-    private = rsa.generate_private_key(
-        public_exponent=65537,
-        key_size=3072
-    )
-    return private, private.public_key()
-
-
-def rsa_pss3072_sign(private_key, message):
-    return private_key.sign(
-        message,
-        padding.PSS(
-            mgf=padding.MGF1(hashes.SHA256()),
-            salt_length=hashes.SHA256().digest_size
-        ),
-        hashes.SHA256()
+def pss_padding():
+    return padding.PSS(
+        mgf=padding.MGF1(hashes.SHA256()),
+        salt_length=hashes.SHA256().digest_size,
     )
 
 
-def rsa_pss3072_verify(public_key, message, signature):
-    public_key.verify(
-        signature,
-        message,
-        padding.PSS(
-            mgf=padding.MGF1(hashes.SHA256()),
-            salt_length=hashes.SHA256().digest_size
-        ),
-        hashes.SHA256()
+def rsa_sign(private, message):
+    return private.sign(message, pss_padding(), hashes.SHA256())
+
+
+def rsa_verify(public, message, signature):
+    return public.verify(signature, message, pss_padding(), hashes.SHA256())
+
+
+def ecdsa_sign(private, message, digest):
+    return private.sign(message, ec.ECDSA(digest()))
+
+
+def ecdsa_verify(public, message, signature, digest):
+    return public.verify(signature, message, ec.ECDSA(digest()))
+
+
+def ordinary_sign(private, message):
+    return private.sign(message)
+
+
+def ordinary_verify(public, message, signature):
+    return public.verify(signature, message)
+
+
+def cryptography_openssl_version():
+    # Python's ssl.OPENSSL_VERSION may differ from pyca/cryptography's OpenSSL.
+    try:
+        from cryptography.hazmat.backends.openssl.backend import backend
+        return backend.openssl_version_text()
+    except (ImportError, AttributeError):
+        return "Unavailable (record manually)"
+
+
+def write_environment_info(output_dir):
+    """Useful for report Part 1; still confirm CPU model/RAM manually."""
+    info = (
+        f"Platform: {platform.platform()}\n"
+        f"Architecture: {platform.machine()}\n"
+        f"Logical CPU count: {os.cpu_count()}\n"
+        f"Processor (may be blank in containers): {platform.processor()}\n"
+        f"Python: {platform.python_version()}\n"
+        f"cryptography: {cryptography.__version__}\n"
+        f"cryptography OpenSSL: {cryptography_openssl_version()}\n"
+        f"Python ssl OpenSSL (may differ): {ssl.OPENSSL_VERSION}\n"
+        "Record CPU model, physical cores, RAM, mains/battery or VM setup manually.\n"
     )
+    (output_dir / "environment.txt").write_text(info, encoding="utf-8")
+    print(info)
 
-# ========== BENCHMARK ==========
 
-
-def benchmark(algorithm, operation, action, writer,
-              runs=101, part="kem"):
-
+def timed_runs(writer, part, algorithm, operation, message_bytes, action, runs=101):
+    """Time only the operation; run 0 is recorded, never used in stats."""
     for run in range(runs):
         start = time.perf_counter_ns()
         action()
-        end = time.perf_counter_ns()
-
-        writer.writerow([
-            part,
-            algorithm,
-            operation,
-            0,
-            run,
-            end - start
-        ])
-
-    print(f"Completed {algorithm} {operation}: {runs} runs")
+        elapsed = time.perf_counter_ns() - start
+        writer.writerow((part, algorithm, operation, message_bytes, run, elapsed))
+        # Progress for slow RSA key generation. Printing is OUTSIDE timing.
+        if operation == "keygen" and algorithm.startswith("RSA"):
+            print(f"  {algorithm} keygen {run + 1}/{runs}", flush=True)
+    print(f"Completed {algorithm} {operation}: {runs} runs", flush=True)
 
 
+def benchmark_kem(writer, algorithm, keygen, encapsulate, decapsulate):
+    private, public = keygen()  # Fixed receiver key pair OUTSIDE timing
+    ciphertext, expected_secret = encapsulate(public)  # Fixed ciphertext OUTSIDE timing
+    assert decapsulate(private, ciphertext) == expected_secret
+    print(f"Verified {algorithm} shared secret", flush=True)
+    count = 21 if algorithm.startswith("RSA-OAEP") else 101
+    timed_runs(writer, "kem", algorithm, "keygen", 0, keygen, count)
+    timed_runs(writer, "kem", algorithm, "encapsulate", 0,
+               lambda: encapsulate(public))
+    timed_runs(writer, "kem", algorithm, "decapsulate", 0,
+               lambda: decapsulate(private, ciphertext))
 
-# ========== MAIN ==========
+
+def benchmark_signature(writer, algorithm, keygen, sign, verify, message):
+    private, public = keygen()  # Fixed key pair OUTSIDE timing
+    signature = sign(private, message)  # Fixed signature OUTSIDE timing
+    verify(public, message, signature)
+    print(f"Verified {algorithm} signature", flush=True)
+    count = 21 if algorithm.startswith("RSA-PSS") else 101
+    timed_runs(writer, "signature", algorithm, "keygen", 0, keygen, count)
+    timed_runs(writer, "signature", algorithm, "sign", 0,
+               lambda: sign(private, message))
+    timed_runs(writer, "signature", algorithm, "verify", 0,
+               lambda: verify(public, message, signature))
+
+
+def benchmark_aead(writer, algorithm, cipher_class, key_bytes, message_bytes):
+    key = os.urandom(key_bytes)  # OUTSIDE timing
+    message = os.urandom(message_bytes)  # OUTSIDE timing
+    cipher = cipher_class(key)  # OUTSIDE timing
+    nonce_for_decrypt = os.urandom(12)
+    ciphertext = cipher.encrypt(nonce_for_decrypt, message, None)
+    assert cipher.decrypt(nonce_for_decrypt, ciphertext, None) == message
+
+    # Each encrypt run uses its own 12 B nonce, created BEFORE clock reads.
+    for run in range(101):
+        nonce = os.urandom(12)
+        start = time.perf_counter_ns()
+        cipher.encrypt(nonce, message, None)
+        elapsed = time.perf_counter_ns() - start
+        writer.writerow(("aead", algorithm, "encrypt", message_bytes, run, elapsed))
+    print(f"Completed {algorithm} encrypt {message_bytes} B: 101 runs", flush=True)
+
+    timed_runs(writer, "aead", algorithm, "decrypt", message_bytes,
+               lambda: cipher.decrypt(nonce_for_decrypt, ciphertext, None))
+
+
+def run_all(writer):
+    # Table 1: key establishment — every listed algorithm, exact spelling.
+    for bits in (3072, 7680):
+        benchmark_kem(writer, f"RSA-OAEP-{bits}",
+                      lambda bits=bits: rsa_gen(bits),
+                      rsa_encapsulate, rsa_decapsulate)
+
+    for name, curve in (
+        ("ECDH-P-256", ec.SECP256R1()),
+        ("ECDH-P-384", ec.SECP384R1()),
+        ("ECDH-P-521", ec.SECP521R1()),
+    ):
+        benchmark_kem(writer, name,
+                      lambda curve=curve: ec_gen(curve),
+                      lambda public, curve=curve: ec_encapsulate(public, curve),
+                      lambda private, ct, curve=curve: ec_decapsulate(private, ct, curve))
+
+    benchmark_kem(writer, "X25519", x25519_gen,
+                  x25519_encapsulate, x25519_decapsulate)
+
+    for name, cls in (
+        ("ML-KEM-768", mlkem.MLKEM768PrivateKey),
+        ("ML-KEM-1024", mlkem.MLKEM1024PrivateKey),
+    ):
+        benchmark_kem(writer, name,
+                      lambda cls=cls: (lambda p: (p, p.public_key()))(cls.generate()),
+                      kem_public_encapsulate, kem_private_decapsulate)
+
+    # Table 2: digital signatures — same random 1 KiB message for ALL cases.
+    message = os.urandom(1024)
+    for bits in (3072, 7680):
+        benchmark_signature(writer, f"RSA-PSS-{bits}",
+                            lambda bits=bits: rsa_gen(bits),
+                            rsa_sign, rsa_verify, message)
+
+    for name, curve, digest in (
+        ("ECDSA-P-256", ec.SECP256R1(), hashes.SHA256),
+        ("ECDSA-P-384", ec.SECP384R1(), hashes.SHA384),
+        ("ECDSA-P-521", ec.SECP521R1(), hashes.SHA512),
+    ):
+        benchmark_signature(writer, name,
+                            lambda curve=curve: ec_gen(curve),
+                            lambda p, m, d=digest: ecdsa_sign(p, m, d),
+                            lambda p, m, s, d=digest: ecdsa_verify(p, m, s, d),
+                            message)
+
+    benchmark_signature(writer, "Ed25519",
+                        lambda: (lambda p: (p, p.public_key()))(
+                            ed25519.Ed25519PrivateKey.generate()),
+                        ordinary_sign, ordinary_verify, message)
+
+    for name, cls in (
+        ("ML-DSA-44", mldsa.MLDSA44PrivateKey),
+        ("ML-DSA-65", mldsa.MLDSA65PrivateKey),
+        ("ML-DSA-87", mldsa.MLDSA87PrivateKey),
+    ):
+        benchmark_signature(writer, name,
+                            lambda cls=cls: (lambda p: (p, p.public_key()))(
+                                cls.generate()),
+                            ordinary_sign, ordinary_verify, message)
+
+    # Table 3: AEAD — all 16 algorithm-length combinations.
+    for algorithm, cipher_class, key_bytes in (
+        ("AES-128-GCM", AESGCM, 16),
+        ("AES-256-GCM", AESGCM, 32),
+        ("ChaCha20-Poly1305", ChaCha20Poly1305, 32),
+        ("AES-256-GCM-SIV", AESGCMSIV, 32),
+    ):
+        for message_bytes in SIZES:
+            benchmark_aead(writer, algorithm, cipher_class, key_bytes, message_bytes)
+
 
 def main():
     if len(sys.argv) != 2:
         sys.exit("Usage: python my_project.py results/run-1")
+    if tuple(map(int, cryptography.__version__.split(".")[:1])) < (50,):
+        sys.exit("cryptography >= 50 is required; run: python -m pip install -U 'cryptography>=50'")
 
     output_dir = Path(sys.argv[1])
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    csv_path = output_dir / "raw.csv"
-
-    # X25519 setup
-    x_private, x_public = x25519_keygen()
-    x_ciphertext, x_secret = x25519_encapsulate(x_public)
-
-    assert x_secret == x25519_decapsulate(
-        x_private, x_ciphertext
-    )
-
-    # ECDH-P-256 setup
-    e_private, e_public = ecdh_keygen()
-    e_ciphertext, e_secret = ecdh_encapsulate(e_public)
-
-    assert e_secret == ecdh_decapsulate(
-        e_private, e_ciphertext
-    )
-
-    # ECDH-P-384 setup
-    p384_private, p384_public = ecdh_p384_keygen()
-
-    p384_ciphertext, p384_secret = ecdh_p384_encapsulate(
-        p384_public
-    )
-
-    assert p384_secret == ecdh_p384_decapsulate(
-        p384_private, p384_ciphertext
-    )
-
-
-    # ECDH-P-521 setup
-    p521_private, p521_public = ecdh_p521_keygen()
-
-    p521_ciphertext, p521_secret = ecdh_p521_encapsulate(
-        p521_public
-    )
-
-    assert p521_secret == ecdh_p521_decapsulate(
-        p521_private, p521_ciphertext
-    )
-
-
-    # ML-KEM-768 setup
-    mlkem_private, mlkem_public = mlkem768_keygen()
-
-    mlkem_ciphertext, mlkem_secret = mlkem768_encapsulate(
-        mlkem_public
-    )
-
-    assert mlkem_secret == mlkem768_decapsulate(
-        mlkem_private, mlkem_ciphertext
-    )
-
-    # ML-KEM-1024 setup
-    mlkem1024_private, mlkem1024_public = mlkem1024_keygen()
-
-    mlkem1024_ciphertext, mlkem1024_secret = mlkem1024_encapsulate(
-        mlkem1024_public
-    )
-
-    assert mlkem1024_secret == mlkem1024_decapsulate(
-        mlkem1024_private, mlkem1024_ciphertext
-    )
-
-    # RSA-OAEP-3072 setup
-    rsa3072_private, rsa3072_public = rsa3072_keygen()
-
-    rsa3072_ciphertext, rsa3072_secret = rsa3072_encapsulate(
-        rsa3072_public
-    )
-
-    assert rsa3072_secret == rsa3072_decapsulate(
-        rsa3072_private, rsa3072_ciphertext
-    )
-
-    # RSA-OAEP-7680 setup
-    rsa7680_private, rsa7680_public = rsa7680_keygen()
-
-    rsa7680_ciphertext, rsa7680_secret = rsa7680_encapsulate(
-        rsa7680_public
-    )
-
-    assert rsa7680_secret == rsa7680_decapsulate(
-        rsa7680_private, rsa7680_ciphertext
-    )
-
-    print("All eight shared secrets verified successfully!")
-
-
-    # Digital signatures: shared 1 KiB message
-    signature_message = os.urandom(1024)
-
-    # RSA-PSS-3072 setup
-    pss3072_private, pss3072_public = rsa_pss3072_keygen()
-
-    pss3072_signature = rsa_pss3072_sign(
-        pss3072_private, signature_message
-    )
-
-    rsa_pss3072_verify(
-        pss3072_public,
-        signature_message,
-        pss3072_signature
-    )
-
-    print("RSA-PSS-3072 signature verified successfully!")
-
-    with csv_path.open("w", newline="") as file:
-        writer = csv.writer(file)
-
-        writer.writerow([
-            "part", "algorithm", "operation",
-            "message_bytes", "run", "nanoseconds"
-        ])
-
-        # X25519
-        benchmark("X25519", "keygen", x25519_keygen, writer)
-
-        benchmark(
-            "X25519", "encapsulate",
-            lambda: x25519_encapsulate(x_public),
-            writer
-        )
-
-        benchmark(
-            "X25519", "decapsulate",
-            lambda: x25519_decapsulate(x_private, x_ciphertext),
-            writer
-        )
-
-        # ECDH-P-256
-        benchmark("ECDH-P-256", "keygen", ecdh_keygen, writer)
-
-        benchmark(
-            "ECDH-P-256", "encapsulate",
-            lambda: ecdh_encapsulate(e_public),
-            writer
-        )
-
-        benchmark(
-            "ECDH-P-256", "decapsulate",
-            lambda: ecdh_decapsulate(e_private, e_ciphertext),
-            writer
-        )
-
-        # ECDH-P-384
-        benchmark(
-            "ECDH-P-384", "keygen",
-            ecdh_p384_keygen, writer
-        )
-
-        benchmark(
-            "ECDH-P-384", "encapsulate",
-            lambda: ecdh_p384_encapsulate(p384_public),
-            writer
-        )
-
-        benchmark(
-            "ECDH-P-384", "decapsulate",
-            lambda: ecdh_p384_decapsulate(
-                p384_private, p384_ciphertext
-            ),
-            writer
-        )
-
-        # ECDH-P-521
-        benchmark(
-            "ECDH-P-521", "keygen",
-            ecdh_p521_keygen, writer
-        )
-
-        benchmark(
-            "ECDH-P-521", "encapsulate",
-            lambda: ecdh_p521_encapsulate(p521_public),
-            writer
-        )
-
-        benchmark(
-            "ECDH-P-521", "decapsulate",
-            lambda: ecdh_p521_decapsulate(
-                p521_private, p521_ciphertext
-            ),
-            writer
-        )
-
-        # ML-KEM-768
-        benchmark(
-            "ML-KEM-768", "keygen",
-            mlkem768_keygen, writer
-        )
-
-        benchmark(
-            "ML-KEM-768", "encapsulate",
-            lambda: mlkem768_encapsulate(mlkem_public),
-            writer
-        )
-
-        benchmark(
-            "ML-KEM-768", "decapsulate",
-            lambda: mlkem768_decapsulate(
-                mlkem_private, mlkem_ciphertext
-            ),
-            writer
-        )
-
-
-        # ML-KEM-1024
-        benchmark(
-            "ML-KEM-1024", "keygen",
-            mlkem1024_keygen, writer
-        )
-
-        benchmark(
-            "ML-KEM-1024", "encapsulate",
-            lambda: mlkem1024_encapsulate(mlkem1024_public),
-            writer
-        )
-
-        benchmark(
-            "ML-KEM-1024", "decapsulate",
-            lambda: mlkem1024_decapsulate(
-                mlkem1024_private, mlkem1024_ciphertext
-            ),
-            writer
-        )
-
-        # RSA-OAEP-3072
-        benchmark(
-            "RSA-OAEP-3072", "keygen",
-            rsa3072_keygen, writer,
-            runs=21
-        )
-
-        benchmark(
-            "RSA-OAEP-3072", "encapsulate",
-            lambda: rsa3072_encapsulate(rsa3072_public),
-            writer
-        )
-
-        benchmark(
-            "RSA-OAEP-3072", "decapsulate",
-            lambda: rsa3072_decapsulate(
-                rsa3072_private, rsa3072_ciphertext
-            ),
-            writer
-        )
-
-        # RSA-OAEP-7680
-        benchmark(
-            "RSA-OAEP-7680", "keygen",
-            rsa7680_keygen, writer,
-            runs=21
-        )
-
-        benchmark(
-            "RSA-OAEP-7680", "encapsulate",
-            lambda: rsa7680_encapsulate(rsa7680_public),
-            writer
-        )
-
-        benchmark(
-            "RSA-OAEP-7680", "decapsulate",
-            lambda: rsa7680_decapsulate(
-                rsa7680_private, rsa7680_ciphertext
-            ),
-            writer
-        )
-
-        # RSA-PSS-3072
-        benchmark(
-            "RSA-PSS-3072", "keygen",
-            rsa_pss3072_keygen, writer,
-            runs=21, part="signature"
-        )
-
-        benchmark(
-            "RSA-PSS-3072", "sign",
-            lambda: rsa_pss3072_sign(
-                pss3072_private, signature_message
-            ),
-            writer, part="signature"
-        )
-
-        benchmark(
-            "RSA-PSS-3072", "verify",
-            lambda: rsa_pss3072_verify(
-                pss3072_public,
-                signature_message,
-                pss3072_signature
-            ),
-            writer, part="signature"
-        )
-
-
-    print(f"Results saved to {csv_path}")
+    write_environment_info(output_dir)
+    raw_csv = output_dir / "raw.csv"
+    temp_csv = output_dir / "raw.incomplete.csv"
+    print(f"Starting complete benchmark. Temporary data: {temp_csv}", flush=True)
+    with temp_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(HEADER)
+        run_all(writer)
+    # Do not replace an earlier complete file with partial measurements.
+    os.replace(temp_csv, raw_csv)
+    print(f"SUCCESS: complete benchmark written to {raw_csv}", flush=True)
+    print("Expected: 8,063 data rows + 1 header = 8,064 CSV lines")
 
 
 if __name__ == "__main__":
