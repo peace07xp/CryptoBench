@@ -195,17 +195,90 @@ def rsa3072_decapsulate(private_key, ciphertext):
         )
     )
 
+# ========== RSA-OAEP-7680 ==========
+
+def rsa7680_keygen():
+    private = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=7680
+    )
+    return private, private.public_key()
+
+
+def rsa7680_encapsulate(public_key):
+    secret = os.urandom(32)
+
+    ciphertext = public_key.encrypt(
+        secret,
+        padding.OAEP(
+            mgf=padding.MGF1(
+                algorithm=hashes.SHA256()
+            ),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
+    return ciphertext, secret
+
+
+def rsa7680_decapsulate(private_key, ciphertext):
+    return private_key.decrypt(
+        ciphertext,
+        padding.OAEP(
+            mgf=padding.MGF1(
+                algorithm=hashes.SHA256()
+            ),
+            algorithm=hashes.SHA256(),
+            label=None
+        )
+    )
+
+# ========== RSA-PSS-3072 ==========
+
+def rsa_pss3072_keygen():
+    private = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=3072
+    )
+    return private, private.public_key()
+
+
+def rsa_pss3072_sign(private_key, message):
+    return private_key.sign(
+        message,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=hashes.SHA256().digest_size
+        ),
+        hashes.SHA256()
+    )
+
+
+def rsa_pss3072_verify(public_key, message, signature):
+    public_key.verify(
+        signature,
+        message,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=hashes.SHA256().digest_size
+        ),
+        hashes.SHA256()
+    )
+
 # ========== BENCHMARK ==========
 
 
-def benchmark(algorithm, operation, action, writer, runs=101):
+def benchmark(algorithm, operation, action, writer,
+              runs=101, part="kem"):
+
     for run in range(runs):
         start = time.perf_counter_ns()
         action()
         end = time.perf_counter_ns()
 
         writer.writerow([
-            "kem",
+            part,
             algorithm,
             operation,
             0,
@@ -214,6 +287,7 @@ def benchmark(algorithm, operation, action, writer, runs=101):
         ])
 
     print(f"Completed {algorithm} {operation}: {runs} runs")
+
 
 
 # ========== MAIN ==========
@@ -300,7 +374,37 @@ def main():
         rsa3072_private, rsa3072_ciphertext
     )
 
-    print("All seven shared secrets verified successfully!")
+    # RSA-OAEP-7680 setup
+    rsa7680_private, rsa7680_public = rsa7680_keygen()
+
+    rsa7680_ciphertext, rsa7680_secret = rsa7680_encapsulate(
+        rsa7680_public
+    )
+
+    assert rsa7680_secret == rsa7680_decapsulate(
+        rsa7680_private, rsa7680_ciphertext
+    )
+
+    print("All eight shared secrets verified successfully!")
+
+
+    # Digital signatures: shared 1 KiB message
+    signature_message = os.urandom(1024)
+
+    # RSA-PSS-3072 setup
+    pss3072_private, pss3072_public = rsa_pss3072_keygen()
+
+    pss3072_signature = rsa_pss3072_sign(
+        pss3072_private, signature_message
+    )
+
+    rsa_pss3072_verify(
+        pss3072_public,
+        signature_message,
+        pss3072_signature
+    )
+
+    print("RSA-PSS-3072 signature verified successfully!")
 
     with csv_path.open("w", newline="") as file:
         writer = csv.writer(file)
@@ -440,6 +544,52 @@ def main():
                 rsa3072_private, rsa3072_ciphertext
             ),
             writer
+        )
+
+        # RSA-OAEP-7680
+        benchmark(
+            "RSA-OAEP-7680", "keygen",
+            rsa7680_keygen, writer,
+            runs=21
+        )
+
+        benchmark(
+            "RSA-OAEP-7680", "encapsulate",
+            lambda: rsa7680_encapsulate(rsa7680_public),
+            writer
+        )
+
+        benchmark(
+            "RSA-OAEP-7680", "decapsulate",
+            lambda: rsa7680_decapsulate(
+                rsa7680_private, rsa7680_ciphertext
+            ),
+            writer
+        )
+
+        # RSA-PSS-3072
+        benchmark(
+            "RSA-PSS-3072", "keygen",
+            rsa_pss3072_keygen, writer,
+            runs=21, part="signature"
+        )
+
+        benchmark(
+            "RSA-PSS-3072", "sign",
+            lambda: rsa_pss3072_sign(
+                pss3072_private, signature_message
+            ),
+            writer, part="signature"
+        )
+
+        benchmark(
+            "RSA-PSS-3072", "verify",
+            lambda: rsa_pss3072_verify(
+                pss3072_public,
+                signature_message,
+                pss3072_signature
+            ),
+            writer, part="signature"
         )
 
 
